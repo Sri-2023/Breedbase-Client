@@ -5,9 +5,9 @@ description = "BrAPI MCP server for Breedbase databases"
 requires-python = ">=3.11"
 dependencies = [
     "pandas",
-    "requests",
+    "requests>=2.31.0",
     "pydantic>=2.0",
-    "authlib",
+    "authlib>=3.2.2",
     "python-dotenv",
     "mcp[cli]>=1.0.0",
     "pytest>=9.0.1",
