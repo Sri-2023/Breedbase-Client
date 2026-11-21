@@ -8,23 +8,24 @@ stays on the server, so a 100,000-row file costs the same as a 20-row one.
 """
 
 import sys
+import pandas as pd
+import logging
 from dataclasses import dataclass, field
 from pathlib import Path
 
-import pandas as pd
-
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / 'src'))  # the breedbase_upload package lives in src/
-
-from breedbase_upload.engine import Conversion, convert, export, suggest_mapping
-from breedbase_upload.reader import ReaderError, Table, read_table
+from breedbase_upload.converter import Conversion, convert, export, suggest_mapping
+from breedbase_upload.reader import ReaderError, SourceTable, read_table
 from breedbase_upload.rules import Issue
 from breedbase_upload.template import Template, TemplateError, available_templates, load_template
 
-SAMPLE_ROWS = 20  # rows shown to Claude by inspect_file
-PREVIEW_ROWS = 10  # rows shown to Claude after convert_file
+log = logging.getLogger(__name__)
+
+SAMPLE_ROWS = 20  # this is just for the claude to see while its using the inspect_file
+PREVIEW_ROWS = 10  # this is for clause to see after it uses the convert_file function 
 MAX_ISSUES = 30  # issues shown to Claude per conversion (errors first)
 MAX_ISSUE_ROWS = 10  # row numbers listed per issue
-EXPORT_FORMATS = ('xlsx', 'csv')
+EXPORT_FORMATS = ('xlsx', 'csv', 'ods')
 
 
 @dataclass
@@ -32,6 +33,7 @@ class ConversionRecord:
   file_id: str
   upload_type: str
   result: Conversion
+  source_format: str
 
 
 @dataclass
@@ -39,7 +41,7 @@ class UploadSession:
   work_dir: Path  # where exports go: the chat's own folder, cleaned up with the chat
   files: dict[str, Path] = field(default_factory=dict)  # file_id -> uploaded file on disk
   names: dict[str, str] = field(default_factory=dict)  # file_id -> file name as uploaded
-  tables: dict[tuple, Table] = field(default_factory=dict)  # (file_id, sheet, upload_type) -> table, read once
+  tables: dict[tuple, SourceTable] = field(default_factory=dict)  # (file_id, sheet, upload_type) -> table, read once
   conversions: dict[str, ConversionRecord] = field(default_factory=dict)  # conversion_id -> convert_file result
   # Counters, not len(): IDs stay unique when a resumed chat restores only some files or none of its conversions
   next_file: int = 1
@@ -86,13 +88,13 @@ def _inspect_file(session: UploadSession, args: dict) -> dict:
   return {
     'file_id': file_id,
     'file_name': session.names[file_id],
-    'format': table.format,
-    'sheets': table.sheets,
-    'sheet': table.sheet,
+    'format': table.file_format,
+    'sheets': table.remaining_sheets,
+    'sheet': table.active_sheet,
     'header_row': table.header_row,
     'columns': list(table.df.columns),
     'row_count': len(table.df),
-    'notes': table.notes,
+    'notes': table.user_messages,
     'sample_rows': _preview(table.df, SAMPLE_ROWS),
   }
 
@@ -116,7 +118,7 @@ def _get_template(session: UploadSession, args: dict) -> dict:
         **({'unit': c.unit} if c.unit else {}),
         **({'description': c.description} if c.description else {}),
       }
-      for c in (t.columns[name] for name in t.column_order)
+      for c in (t.columns[name] for name in t.col_order)
     ],
     **(
       {
@@ -161,12 +163,12 @@ def _convert_file(session: UploadSession, args: dict) -> dict:
       raise ValueError(f'mapping_overrides column {pos} is out of range; the file has {len(targets)} columns (0-based)')
     targets[pos] = override.get('target')
 
-  constants = {k: str(v) for k, v in (args.get('constants') or {}).items()}
+  constants = {k: str(v) for k, v in (args.get('constants') or {}).items() if v is not None}
   result = convert(table.df, t, targets, constants, args.get('date_order'))
 
   conversion_id = f'c{session.next_conversion}'
   session.next_conversion += 1
-  session.conversions[conversion_id] = ConversionRecord(file_id, t.name, result)
+  session.conversions[conversion_id] = ConversionRecord(file_id, t.name, result, table.file_format)
   errors = sum(i.severity == 'error' for i in result.issues)
   return {
     'conversion_id': conversion_id,
@@ -189,7 +191,12 @@ def _export_file(session: UploadSession, args: dict) -> dict:
     raise ValueError(f'Unknown conversion_id {conversion_id!r}; conversions: {list(session.conversions)}')
   if not record.result.ok:
     return {'error': 'This conversion still has errors, so no file was exported. Fix them and convert again.'}
-  fmt = args.get('format') or 'xlsx'
+
+  if record.source_format in ('xlsx', 'ods'):
+    default = record.source_format
+  else:
+    default = 'xlsx'
+  fmt = args.get('format') or default
   session.work_dir.mkdir(parents=True, exist_ok=True)
   path = export(record.result.df, session.work_dir / f'{record.upload_type}_upload_{conversion_id}.{fmt}')
   return {
@@ -210,12 +217,13 @@ _HANDLERS = {
 }
 
 # --- tool definitions for Claude -----------------------------------------------------------------------------------
+# please refer to this document: https://theaiengineer.substack.com/p/what-is-function-calling
 
 _FILE_ID = {'type': 'string', 'description': "ID of an attached file, e.g. 'f1'"}
 _SHEET = {'type': 'string', 'description': 'Sheet to read; only needed when the file has several sheets'}
 _UPLOAD_TYPE = {
   'type': 'string',
-  'description': "Upload type from list_upload_types: e.g. 'multi_trial', 'single_trial', 'accessions', 'crosses', "
+  'description': "Upload type from list_upload_types: e.g. 'multi_trial', 'single_trial', 'accessions', 'crosses',"
   "'pedigree' or 'vector'",
 }
 
@@ -311,7 +319,11 @@ UPLOAD_TOOLS: list[dict] = [
       'type': 'object',
       'properties': {
         'conversion_id': {'type': 'string', 'description': "ID returned by convert_file, e.g. 'c2'"},
-        'format': {'type': 'string', 'enum': list(EXPORT_FORMATS), 'description': 'Default xlsx'},
+        'format': {
+          'type': 'string',
+          'enum': list(EXPORT_FORMATS),
+          'description': "Default: the uploaded file's format if xlsx or ods, otherwise xlsx.",
+        },
       },
       'required': ['conversion_id'],
     },
@@ -328,6 +340,9 @@ def run_upload_tool(session: UploadSession, name: str, args: dict) -> dict:
     return _HANDLERS[name](session, args)
   except (ReaderError, TemplateError, ValueError) as e:
     return {'error': str(e)}
+  except Exception as e:
+    log.exception('upload tool %s failed', name)
+    return {'error': f'{name} failed unexpectedly ({type(e).__name__}). Tell the user; do not retry the same call.'}
 
 
 _LABELS = {
@@ -390,7 +405,7 @@ def _validate(name: str, args) -> None:
     raise ValueError(f'format must be one of {list(EXPORT_FORMATS)}')
 
 
-def _load(session: UploadSession, file_id: str, sheet: str | None, upload_type: str | None = None) -> Table:
+def _load(session: UploadSession, file_id: str, sheet: str | None, upload_type: str | None = None) -> SourceTable:
   """Read a file once per (file, sheet, upload type); the upload type's names help find the header row."""
   if file_id not in session.files:
     raise ValueError(f'Unknown file_id {file_id!r}; attached files: {list(session.files) or "none"}')
@@ -400,7 +415,7 @@ def _load(session: UploadSession, file_id: str, sheet: str | None, upload_type: 
       known = load_template(upload_type).known_headers
     else:  # type not chosen yet: any template's names
       known = frozenset().union(*(load_template(n).known_headers for n in available_templates()))
-    session.tables[key] = read_table(session.files[file_id], sheet, known)
+    session.tables[key] = read_table(session.files[file_id], sheet, known, name=session.names[file_id])
   return session.tables[key]
 
 
@@ -443,5 +458,5 @@ def _dialog_stock_type(t: Template, df: pd.DataFrame) -> str:
   """The 'Stock type' to choose in Breedbase's single-trial upload dialog for this file."""
   for st in t.stock_types.values():
     if st.column in df.columns:
-      return st.dialog_label
-  return t.stock_types[t.default_stock_type].dialog_label
+      return st.label
+  return t.stock_types[t.default_stock_type].label
