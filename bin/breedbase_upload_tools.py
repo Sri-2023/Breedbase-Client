@@ -5,6 +5,14 @@ chat, calls register_file() for each attachment, and sends tool calls named in U
 
 Claude only ever sees file and conversion IDs, column names, a sample of rows and the issues found; the full table
 stays on the server, so a 100,000-row file costs the same as a 20-row one.
+
+There are many tools that are in this module:
+inspect_file -> propose mapping -> convert_file -> check_names_in_breedbase (db_checks.py) -> export_file
+In simple terms, it takes the conversion_id that convert_file returned, run validate_upload_sheet_in_breedbase
+on that converted sheet, and give Claude the issues in the same shape convert_file already uses, so Claude explains them the same way
+
+To make this happen, it depends on
+class ConversionRecord, _issues_payload, _validate, _HANDLERS, UPLOAD_TOOLS, and _LABELS
 """
 
 import sys
@@ -18,14 +26,19 @@ from breedbase_upload.converter import Conversion, convert, export, suggest_mapp
 from breedbase_upload.reader import ReaderError, SourceTable, read_table
 from breedbase_upload.rules import Issue
 from breedbase_upload.template import Template, TemplateError, available_templates, load_template
+from breedbase_upload.db_checks import BreedbaseLists, _template_column, validate_upload_sheet_in_breedbase
+from brapi_workflows.brapi_server import BrapiServer
 
 log = logging.getLogger(__name__)
 
 SAMPLE_ROWS = 20  # this is just for the claude to see while its using the inspect_file
-PREVIEW_ROWS = 10  # this is for clause to see after it uses the convert_file function 
+PREVIEW_ROWS = 10  # this is for clause to see after it uses the convert_file function
 MAX_ISSUES = 30  # issues shown to Claude per conversion (errors first)
 MAX_ISSUE_ROWS = 10  # row numbers listed per issue
+MAX_ACCEPTED_NAMES = 5  # It lists first 5 accepted names alaphabetically, with count giving the total
 EXPORT_FORMATS = ('xlsx', 'csv', 'ods')
+# for the single trials: Values the breeder types in the Breedbase upload dialog (not in the file) that breedbase must know
+TRIAL_DIALOG_COLUMNS = ('trial_name', 'breeding_program', 'location')
 
 
 @dataclass
@@ -34,6 +47,9 @@ class ConversionRecord:
   upload_type: str
   result: Conversion
   source_format: str
+  breedbase_db_issues: list[Issue] | None = (
+    None  # the last check_names_in_breedbase of this conversion; None = not checked
+  )
 
 
 @dataclass
@@ -46,6 +62,9 @@ class UploadSession:
   # Counters, not len(): IDs stay unique when a resumed chat restores only some files or none of its conversions
   next_file: int = 1
   next_conversion: int = 1
+  # breedbase_lists: BreedbaseLists | None = None # basically the chat app sets it when it connects, using the breeder's own login. None means, not connected; the tool then tells calude to ask the breeder to log in. Put it after conversions.
+  # the breeder's own Breedbase connection, set by the chat app when it connects; None = not connected
+  brapi_server: BrapiServer | None = None
 
 
 def register_file(session: UploadSession, path: Path, name: str) -> str:  # this stores the file's real path
@@ -184,14 +203,70 @@ def _convert_file(session: UploadSession, args: dict) -> dict:
   }
 
 
+def check_names_in_breedbase_db(session: UploadSession, args: dict) -> dict:
+  """check the converted sheet name against Breedbase database : names that must exist, and names that must be new"""
+  conversion_id = args['conversion_id']
+  record = _conversion_record(session, conversion_id)
+  if session.brapi_server is None:
+    return {'error': 'Not connected to Breedbase, so the names could not be checked. Ask the user to log in again'}
+
+  template = load_template(record.upload_type)
+  trial_dialog_values = args.get('trial_dialog_values') or {}
+  if trial_dialog_values and not (_is_trial(template) and template.group_by is None):
+    raise ValueError('trial_dialog_values are only for single_trial: other upload types have these values as columns')
+
+  # a fresh BreedbaseLists for every check: a location the breeder added in Breedbase since the last check is seen
+  breedbase_lists = BreedbaseLists(session.brapi_server)
+  names_accepted = {}
+  issues = validate_upload_sheet_in_breedbase(
+    record.result.df, template, breedbase_lists, trial_dialog_values, names_accepted
+  )
+  record.breedbase_db_issues = issues  # export_file reads it
+  errors = sum(i.severity == 'error' for i in issues)
+  accepted = []  # the names Breedbase will accept, so the breeder hears what is right too, not only the problems
+  for column, names in names_accepted.items():
+    if _template_column(template, column).db_check.must_exist:
+      meaning = 'already in Breedbase'
+    else:
+      meaning = 'new: not in Breedbase yet, as it must be'
+    accepted.append({'column': column, 'meaning': meaning, 'count': len(names), 'names': names[:MAX_ACCEPTED_NAMES]})
+  return {
+    'conversion_id': conversion_id,
+    'error_count': errors,
+    'warning_count': len(issues) - errors,
+    'issues': _issues_payload(issues),
+    'names_accepted': accepted,
+  }
+
+
 def _export_file(session: UploadSession, args: dict) -> dict:
   conversion_id = args['conversion_id']
-  record = session.conversions.get(conversion_id)
-  if record is None:
-    raise ValueError(f'Unknown conversion_id {conversion_id!r}; conversions: {list(session.conversions)}')
+  record = _conversion_record(session, conversion_id)
+
   if not record.result.ok:
     return {'error': 'This conversion still has errors, so no file was exported. Fix them and convert again.'}
 
+  breedbase_db_issues = []
+  if session.brapi_server is not None:
+    if record.breedbase_db_issues is None:
+      return {
+        'error': 'This conversion has not been checked against Breedbase yet. Call check_names_in_breedbase first.'
+      }
+    breedbase_errors = sum(i.severity == 'error' for i in record.breedbase_db_issues)
+    if breedbase_errors:
+      return {
+        'error': f'Breedbase would reject this file ({breedbase_errors} error(s) from check_names_in_breedbase), so no '
+        'file was exported. Fix them in the file or in Breedbase, then convert and check again.'
+      }
+    breedbase_db_issues = record.breedbase_db_issues
+  # warnings: the converter's and Breedbase's. The file is written only after the user has seen them and agreed.
+  warning_count = len(record.result.issues) + len(breedbase_db_issues)
+  if warning_count and args.get('warnings_accepted') is not True:
+    return {
+      'error': f'This conversion has {warning_count} warning(s). Explain them to the user. Export only after the user '
+      'says to go ahead anyway, by calling export_file again with warnings_accepted=true.',
+      'warning_count': warning_count,
+    }
   if record.source_format in ('xlsx', 'ods'):
     default = record.source_format
   else:
@@ -202,9 +277,18 @@ def _export_file(session: UploadSession, args: dict) -> dict:
   return {
     'path': str(path),
     'file_name': path.name,
+    'upload_type': record.upload_type,
     'row_count': len(record.result.df),
-    'warning_count': len(record.result.issues),
+    'warning_count': warning_count,
   }
+
+
+def _conversion_record(session: UploadSession, conversion_id: str) -> ConversionRecord:
+  """The convert_file result for this id. Shared by check_names_in_breedbase and export_file."""
+  record = session.conversions.get(conversion_id)
+  if record is None:
+    raise ValueError(f'Unknown conversion_id {conversion_id!r}; conversions: {list(session.conversions)}')
+  return record
 
 
 _HANDLERS = {
@@ -214,6 +298,7 @@ _HANDLERS = {
   'propose_mapping': _propose_mapping,
   'convert_file': _convert_file,
   'export_file': _export_file,
+  'check_names_in_breedbase': check_names_in_breedbase_db,
 }
 
 # --- tool definitions for Claude -----------------------------------------------------------------------------------
@@ -310,10 +395,34 @@ UPLOAD_TOOLS: list[dict] = [
     'eager_input_streaming': True,
   },
   {
+    'name': 'check_names_in_breedbase',
+    'description': (
+      'Check the converted file against the Breedbase database: names that must already exists (accessions, locations, breeding programs, seedlots,'
+      'crosses, parents) and names that must be new (trial_names, plot_names, new accessions, cross unique ids). Call it after every convert_file, before eport_file. For'
+      'single_trial, first ask the user for the trial name, breeding program and location they will type in the Breedbase_upload dialog, and pass them as trial_dialog_values.'
+      'Errors mean Breedbase will reject the upload. A "not checked" warning means the name could not be looked up: never tell the user it is missing.'
+    ),
+    'input_schema': {
+      'type': 'object',
+      'properties': {
+        'conversion_id': {'type': 'string', 'description': "ID returned by convert_file, e.g. 'c2'"},
+        'trial_dialog_values': {
+          'type': 'object',
+          'description': 'single_trial only: values the user will type in the Breedbase upload dialog',
+          'properties': {column: {'type': 'string'} for column in TRIAL_DIALOG_COLUMNS},
+          'additionalProperties': False,
+        },
+      },
+      'required': ['conversion_id'],
+    },
+    'eager_input_streaming': True,
+  },
+  {
     'name': 'export_file',
     'description': (
-      'Write the converted file for the user to download and upload to Breedbase. Only works when the conversion '
-      'has no errors. Tell the user about any remaining warnings before exporting.'
+      'Write the converted file for the user to download and upload to Breedbase. Works only when the conversion '
+      'has no errors and check_names_in_breedbase found no errors. If there are warnings, explain them to the user'
+      'first and pass warnings_accepted=true only after the user says to export anyway.'
     ),
     'input_schema': {
       'type': 'object',
@@ -323,6 +432,10 @@ UPLOAD_TOOLS: list[dict] = [
           'type': 'string',
           'enum': list(EXPORT_FORMATS),
           'description': "Default: the uploaded file's format if xlsx or ods, otherwise xlsx.",
+        },
+        'warnings_accepted': {
+          'type': 'boolean',
+          'description': 'true only after the user has seen the warnings and said to export anyway',
         },
       },
       'required': ['conversion_id'],
@@ -352,6 +465,7 @@ _LABELS = {
   'propose_mapping': 'Propose column mapping',
   'convert_file': 'Convert and check',
   'export_file': 'Export file',
+  'check_names_in_breedbase': 'Check names in Breedbase instances',
 }
 
 
@@ -372,6 +486,7 @@ _REQUIRED = {
   'get_template': ('upload_type',),
   'propose_mapping': ('file_id', 'upload_type'),
   'convert_file': ('file_id', 'upload_type'),
+  'check_names_in_breedbase': ('conversion_id',),
   'export_file': ('conversion_id',),
 }
 
@@ -403,6 +518,18 @@ def _validate(name: str, args) -> None:
     raise ValueError("date_order must be 'DMY' or 'MDY'")
   if args.get('format') not in (None, *EXPORT_FORMATS):
     raise ValueError(f'format must be one of {list(EXPORT_FORMATS)}')
+
+  if args.get('warnings_accepted') is not None and not isinstance(args['warnings_accepted'], bool):
+    raise ValueError('warnings_accepted must be true or false')
+  dialog_values = args.get('trial_dialog_values')
+  if dialog_values is not None:
+    if not isinstance(dialog_values, dict):
+      raise ValueError('trial_dialog_values must be an object')
+    for column, value in dialog_values.items():
+      if column not in TRIAL_DIALOG_COLUMNS:
+        raise ValueError(f'trial_dialog_values: {column!r} is not one of {list(TRIAL_DIALOG_COLUMNS)}')
+      if not isinstance(value, str):
+        raise ValueError(f'trial_dialog_values.{column} must be a string')
 
 
 def _load(session: UploadSession, file_id: str, sheet: str | None, upload_type: str | None = None) -> SourceTable:
