@@ -18,7 +18,7 @@ user_session_timeout = 1296000  # 15 days
 cache = false
 
 # Authorized origins
-allow_origins = ["*"]
+allow_origins = ["*"] #becomes the site's own address
 
 [features]
 # Process and display HTML in messages. This can be a security risk (see https://stackoverflow.com/questions/19603097/why-is-it-dangerous-to-render-user-generated-html-or-javascript)
@@ -97,7 +97,7 @@ language = "en-US"
 # description = ""
 
 # Chain of Thought (CoT) display mode. Can be "hidden", "tool_call" or "full".
-cot = "hidden"
+cot = "tool_call" # it would show a tool call "search Studies", "fetch germplasm"
 
 # Specify a CSS file that can be used to customize the user interface.
 # The CSS file can be served from the public directory or via an external link.
