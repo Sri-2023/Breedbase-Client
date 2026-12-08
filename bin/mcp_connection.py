@@ -7,14 +7,14 @@ MCP client of the server for the database the user logged in to, set in .env:
   MCP_URL_CASSAVABASE=http://127.0.0.1:8102/mcp
   MCP_TOKEN_CASSAVABASE=<the server's MCP_SERVER_TOKEN>     # empty if that server does not require one
 
-Each conversation opens its own MCP session, so the server keeps its results separate from other users'. 
+Each conversation opens its own MCP session, so the server keeps its results separate from other users'.
 Every request carries the server token (Authorization: Bearer) and, for logged-in users, their own Breedbase token
-(X-Breedbase-Token), so Breedbase applies that user's permissions and also it uses the user-defined roles that were set to that user. 
+(X-Breedbase-Token), so Breedbase applies that user's permissions and also it uses the user-defined roles that were set to that user.
 Guests send no Breedbase token: public data only.
 
-The X-Breedbase-Token authenticates users based on their active database login. 
-Users must first log in to the target database using the link provided on the sign-in page. 
-Once authenticated, a chat session remains valid for two hours. 
+The X-Breedbase-Token authenticates users based on their active database login.
+Users must first log in to the target database using the link provided on the sign-in page.
+Once authenticated, a chat session remains valid for two hours.
 After this period, the user must refresh the token to continue
 
 
@@ -32,6 +32,7 @@ import os
 import re
 from collections.abc import Mapping
 from dataclasses import dataclass
+from mcp.shared.exceptions import McpError
 
 import httpx
 import pandas as pd
@@ -44,6 +45,7 @@ TOKEN_HEADER = 'X-Breedbase-Token'
 EXCLUDED_TOOLS = frozenset({'download_images', 'get_download_instructions', 'quick_download_link'})
 RESULT_ADDRESS = re.compile(r'brapi://results/([^/\s\'"]+)/([^/\s\'"]+)')
 DOWNLOAD_TIMEOUT_SECONDS = 120
+TOOL_TIMEOUT_SECONDS = 120  # a tool call taking longer than this is abandoned and reported to Claude as an error
 MAX_TABLE_BYTES = 50_000_000  # a stored result larger than this is not fetched into the chat
 
 
@@ -79,8 +81,8 @@ class ToolResult:
 
 class McpConnection:
   """
-  One conversation's MCP session with one database's server. 
-  Opened on first use; reopened once if the server restarted or the session expired 
+  One conversation's MCP session with one database's server.
+  Opened on first use; reopened once if the server restarted or the session expired
   (the server's earlier results are then gone, and Claude is told so).
   """
 
@@ -136,12 +138,43 @@ class McpConnection:
       return ToolResult(text=f'Error: tool {name!r} is not available here.', is_error=True, data=None)
     for attempt in (1, 2):
       await self.open()
+      # try:
+      #   result = await self._client.call_tool(name, args, timeout=TOOL_TIMEOUT_SECONDS, raise_on_error=False)
+      #   break
+      # except McpUnavailable:
+      #   raise
+      # try:
+      #   result = await self._client.call_tool(name, args, timeout=TOOL_TIMEOUT_SECONDS, raise_on_error=False)
+      #   break
+      # except McpError as e:
+      #   if e.error.code != httpx.codes.REQUEST_TIMEOUT:
+      #     raise
+      #   # Not retried: the same request would time out again
+      #   return ToolResult(
+      #     text=f'Error: {name} took longer than {TOOL_TIMEOUT_SECONDS} seconds and was stopped. The request is '
+      #     'probably too large; narrow it (e.g. filter by studyDbId or trialDbId) and try again.',
+      #     is_error=True,
+      #     data=None,
+      #   )
+      # except McpUnavailable:
+      #   raise
+      # except Exception as e:
+      #   await self.close()
+      #   if attempt == 2:
       try:
-        result = await self._client.call_tool(name, args, raise_on_error=False)
+        result = await self._client.call_tool(name, args, timeout=TOOL_TIMEOUT_SECONDS, raise_on_error=False)
         break
       except McpUnavailable:
         raise
       except Exception as e:
+        if isinstance(e, McpError) and e.error.code == httpx.codes.REQUEST_TIMEOUT:
+          # Not retried: the same request would time out again
+          return ToolResult(
+            text=f'Error: {name} took longer than {TOOL_TIMEOUT_SECONDS} seconds and was stopped. The request is '
+            'probably too large; narrow it (e.g. filter by studyDbId or trialDbId) and try again.',
+            is_error=True,
+            data=None,
+          )
         await self.close()
         if attempt == 2:
           raise McpUnavailable(f'The MCP server stopped answering ({type(e).__name__}).') from e
@@ -164,7 +197,10 @@ class McpConnection:
       response = await http.get(f'{self.server.base_url}/download/{session_id}/{result_id}', headers=headers)
     if response.status_code != 200 or len(response.content) > MAX_TABLE_BYTES:
       return None
-    return pd.read_csv(io.BytesIO(response.content), dtype=str, keep_default_na=False)
+    try:
+      return pd.read_csv(io.BytesIO(response.content), dtype=str, keep_default_na=False)
+    except pd.errors.EmptyDataError:
+      return None  # a search with no matches is stored as an empty CSV: there is no table to show
 
 
 def result_address(data: dict | None) -> str | None:
