@@ -1,25 +1,40 @@
-import requests
 from typing import Dict, Any
 from pathlib import Path
 import sys
-from utils import logger
 import logging
 from authlib.integrations.base_client.errors import InvalidTokenError
 from client.auth.sgn_auth import create_sgn_session
 from client.auth.no_auth import create_base_session
 from config.type import BrapiServerConfig
 
+REQUEST_TIMEOUT = 60
+GENOTYPING_TIMEOUT = 300  # callset/calls/variantsets can take minutes on breedbase
+GENOTYPING_SERVICES = (
+  'calls',
+  'callsets',
+  'variants',
+  'variantsets',
+  'samples',
+  'markerpositions',
+  'maps',
+  'references',
+  'referencesets',
+  'allelematrix',
+)  # these are supported by BrAPI_germplasm module. However, have not set-it-up to work with genotyping data yet.
+
 
 class BrapiClient:
+  """knows how to make network requests"""
+
   def __init__(self, config: BrapiServerConfig):
     self.username = config.username
     self.password = config.password
     self.base_url = config.base_url.rstrip('/')
-    
+
     # Normalize auth type to lowercase for comparison
     self._auth_type = config.authtype.lower() if config.authtype else None
-    
-    if self._auth_type == "sgn":
+
+    if self._auth_type == 'sgn':
       self.session = create_sgn_session(
         base_url=self.base_url,
         auto_login=True,
@@ -35,39 +50,40 @@ class BrapiClient:
   def _try_reauth(self) -> bool:
     """
     Attempt re-authentication once for SGN sessions.
-    
+
     SGN servers don't support OAuth2 refresh tokens, so we must
     re-authenticate with username/password when the token expires.
-    
+
     Returns:
         True if re-auth successful, False otherwise
     """
-    if self._auth_type != "sgn":
+    if self._auth_type != 'sgn':
       return False
-    
+
     if not hasattr(self.session, 'login') or not self.username or not self.password:
-      logging.info("Re-auth skipped: missing login method or credentials")
+      logging.info('Re-auth skipped: missing login method or credentials')
       return False
-    
+
     try:
-      logging.info("Token expired, attempting re-authentication...")
+      logging.info('Token expired, attempting re-authentication...')
       self.session.login(self.username, self.password)
-      logging.info("Re-authentication successful")
+      logging.info('Re-authentication successful')
       return True
+
     except Exception as e:
-      logging.error(f"Re-authentication failed: {e}")
+      logging.error(f'Re-authentication failed: {e}')
       return False
 
   def _get(self, path: str, params=None) -> Dict[str, Any]:
     url = f'{self.base_url}/{path.lstrip("/")}'
     try:
       # Let other execptions bubble up to the tool wrapper
-      resp = self.session.get(url, params=params, timeout=60)
+      resp = self.session.get(url, params=params, timeout=self._timeout_for(path))
       resp.raise_for_status()
       return resp.json()
     except InvalidTokenError:
       if self._try_reauth():
-        resp = self.session.get(url, params=params, timeout=60)
+        resp = self.session.get(url, params=params, timeout=self._timeout_for(path))
         resp.raise_for_status()
         return resp.json()
       raise
@@ -75,12 +91,12 @@ class BrapiClient:
   def _post(self, path: str, json=None, data=None, params=None) -> Dict[str, Any]:
     url = f'{self.base_url}/{path.lstrip("/")}'
     try:
-      resp = self.session.post(url, json=json, data=data, params=params, timeout=60)
+      resp = self.session.post(url, json=json, data=data, params=params, timeout=self._timeout_for(path))
       resp.raise_for_status()
       return resp.json()
     except InvalidTokenError:
       if self._try_reauth():
-        resp = self.session.post(url, json=json, data=data, params=params, timeout=60)
+        resp = self.session.post(url, json=json, data=data, params=params, timeout=self._timeout_for(path))
         resp.raise_for_status()
         return resp.json()
       raise
@@ -95,7 +111,7 @@ class BrapiClient:
       # sys.stderr.write(f"{resp.json()}")
       return resp.json()
     except Exception as e:
-      sys.stderr.write(f"Error fetching serverinfo from {url}: {e}\n")
+      sys.stderr.write(f'Error fetching serverinfo from {url}: {e}\n')
       return {}
 
   def download_file(self, url: str, output_path: Path) -> bool:
@@ -119,3 +135,16 @@ class BrapiClient:
         f.write(chunk)
 
     return True
+
+  def _timeout_for(self, path) -> int:
+    parts = path.strip('/').split('/')
+
+    service = parts[0]
+
+    if service == 'search' and len(parts) > 1:
+      service = parts[1]
+
+    if service in GENOTYPING_SERVICES:
+      return GENOTYPING_TIMEOUT
+    else:
+      return REQUEST_TIMEOUT
